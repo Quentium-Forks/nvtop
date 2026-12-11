@@ -6,6 +6,11 @@
 #include "../src/extract_gpuinfo_nvidia.c"
 #include "nvtop/extract_gpuinfo.h"
 
+#include <ftw.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #define CHECK(condition)                                                                                               \
   do {                                                                                                                 \
     if (!(condition)) {                                                                                                \
@@ -95,6 +100,26 @@ static nvmlReturn_t unsupported_temperature(nvmlDevice_t device, nvmlTemperature
   return unsupported_uint(device, value);
 }
 
+static unsigned hotspot_version;
+
+// Reports a 95°C hotspot, rejecting a versioned struct the driver would not recognize
+static nvmlReturn_t hotspot_temperature(nvmlDevice_t device, nvmlTemperature_v1_t *temperature) {
+  (void)device;
+  hotspot_version = temperature->version;
+  if (temperature->version != ((unsigned)sizeof(*temperature) | (1U << 24)))
+    return (nvmlReturn_t)25; // NVML_ERROR_ARGUMENT_VERSION_MISMATCH
+  if (temperature->sensorType != NVML_TEMPERATURE_GPU_MAX)
+    return NVML_ERROR_NOT_SUPPORTED;
+  temperature->temperature = 95;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t no_hotspot_temperature(nvmlDevice_t device, nvmlTemperature_v1_t *temperature) {
+  (void)device;
+  (void)temperature;
+  return NVML_ERROR_NOT_SUPPORTED;
+}
+
 static unsigned fan_count_value;
 static nvmlReturn_t fan_count_status;
 static unsigned fan_speed_v2_values[4];
@@ -137,6 +162,8 @@ static void setup(void) {
   nvmlDeviceGetBusType = NULL;
   nvmlDeviceGetC2cModeInfoV = NULL;
   nvmlDeviceGetFieldValues = NULL;
+  nvmlDeviceGetTemperatureV = NULL;
+  hotspot_version = 0;
   nvmlDeviceGetNumFans = NULL;
   nvmlDeviceGetFanSpeed_v2 = NULL;
   fan_count_status = legacy_fan_speed_status = NVML_SUCCESS;
@@ -798,46 +825,49 @@ static bool c2c_field_types(void) {
   setup();
   nvmlDeviceGetFieldValues = typed_field_values;
   c2c_field_call_status = NVML_SUCCESS;
+  // Every integer type is read; unsigned values beyond LLONG_MAX are capped, and the
+  // link count caps at UINT_MAX and reads a count of zero or below as no links
+  const long long ulong_max_read = ULONG_MAX > LLONG_MAX ? LLONG_MAX : (long long)ULONG_MAX;
   const struct {
     nvmlValueType_t type;
     nvmlValue_t value;
     bool valid;
-    unsigned long long expected;
+    long long expected;
+    unsigned links;
   } cases[] = {
-      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 8}, true, 8},
-      {NVML_VALUE_TYPE_UNSIGNED_LONG, {.ulVal = ULONG_MAX}, true, ULONG_MAX},
-      {NVML_VALUE_TYPE_UNSIGNED_LONG_LONG, {.ullVal = ULLONG_MAX}, true, ULLONG_MAX},
-      {NVML_VALUE_TYPE_UNSIGNED_SHORT, {.usVal = 8}, true, 8},
-      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 0}, true, 0},
-      {NVML_VALUE_TYPE_DOUBLE, {.dVal = 8.0}, false, 0},
-      {NVML_VALUE_TYPE_SIGNED_INT, {.siVal = 8}, false, 0},
-      {NVML_VALUE_TYPE_SIGNED_LONG_LONG, {.sllVal = -1}, false, 0},
-      {NVML_VALUE_TYPE_COUNT, {.ullVal = 8}, false, 0},
+      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 8}, true, 8, 8},
+      {NVML_VALUE_TYPE_UNSIGNED_LONG, {.ulVal = ULONG_MAX}, true, ulong_max_read, UINT_MAX},
+      {NVML_VALUE_TYPE_UNSIGNED_LONG_LONG, {.ullVal = ULLONG_MAX}, true, LLONG_MAX, UINT_MAX},
+      {NVML_VALUE_TYPE_UNSIGNED_SHORT, {.usVal = 8}, true, 8, 8},
+      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 0}, true, 0, 0},
+      {NVML_VALUE_TYPE_SIGNED_INT, {.siVal = 8}, true, 8, 8},
+      {NVML_VALUE_TYPE_SIGNED_LONG_LONG, {.sllVal = -1}, true, -1, 0},
+      {NVML_VALUE_TYPE_DOUBLE, {.dVal = 8.0}, false, 0, 0},
+      {NVML_VALUE_TYPE_COUNT, {.ullVal = 8}, false, 0, 0},
   };
   for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
     c2c_field_sample = (nvmlFieldValue_t){
         .valueType = cases[i].type, .value = cases[i].value, .nvmlReturn = NVML_SUCCESS};
-    unsigned long long value = 42;
-    CHECK(gpuinfo_nvidia_get_field_value_u64(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value) == cases[i].valid);
+    long long value = 42;
+    CHECK(gpuinfo_nvidia_get_field_value_ll(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value) == cases[i].valid);
     CHECK(value == (cases[i].valid ? cases[i].expected : 42));
-    unsigned expected_count = cases[i].expected > UINT_MAX ? UINT_MAX : (unsigned)cases[i].expected;
-    CHECK(gpuinfo_nvidia_c2c_link_count(NULL) == expected_count);
+    CHECK(gpuinfo_nvidia_c2c_link_count(NULL) == cases[i].links);
   }
 
   // Both the overall query and the individual field must succeed.
   c2c_field_sample = (nvmlFieldValue_t){
       .valueType = NVML_VALUE_TYPE_UNSIGNED_INT, .value.uiVal = 8, .nvmlReturn = NVML_ERROR_NOT_SUPPORTED};
-  unsigned long long value = 42;
-  CHECK(!gpuinfo_nvidia_get_field_value_u64(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
+  long long value = 42;
+  CHECK(!gpuinfo_nvidia_get_field_value_ll(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
   CHECK(value == 42);
   CHECK(gpuinfo_nvidia_c2c_link_count(NULL) == 0);
   c2c_field_sample.nvmlReturn = NVML_SUCCESS;
   c2c_field_call_status = NVML_ERROR_NO_PERMISSION;
-  CHECK(!gpuinfo_nvidia_get_field_value_u64(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
+  CHECK(!gpuinfo_nvidia_get_field_value_ll(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
   CHECK(value == 42);
   CHECK(gpuinfo_nvidia_c2c_link_count(NULL) == 0);
   nvmlDeviceGetFieldValues = NULL;
-  CHECK(!gpuinfo_nvidia_get_field_value_u64(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
+  CHECK(!gpuinfo_nvidia_get_field_value_ll(NULL, NVML_FI_DEV_C2C_LINK_COUNT, 0, &value));
   CHECK(value == 42);
   CHECK(gpuinfo_nvidia_c2c_link_count(NULL) == 0);
   return true;
@@ -1151,6 +1181,218 @@ static bool fan_count_zero(void) {
   return true;
 }
 
+static nvmlFieldValue_t mem_temp_field_sample;
+
+// Answers NVML_FI_DEV_MEMORY_TEMP only, so the test also checks that this is the field read
+static nvmlReturn_t mem_temp_field_values(nvmlDevice_t device, unsigned count, nvmlFieldValue_t *values) {
+  (void)device;
+  for (unsigned i = 0; i < count; ++i) {
+    if (values[i].fieldId == NVML_FI_DEV_MEMORY_TEMP) {
+      values[i].valueType = mem_temp_field_sample.valueType;
+      values[i].value = mem_temp_field_sample.value;
+      values[i].nvmlReturn = mem_temp_field_sample.nvmlReturn;
+    } else {
+      values[i].nvmlReturn = NVML_ERROR_NOT_SUPPORTED;
+    }
+  }
+  return NVML_SUCCESS;
+}
+
+static bool mem_temp_field_types(void) {
+  setup();
+  nvmlDeviceGetFieldValues = mem_temp_field_values;
+  // Read through the shared field helper: integer types are widened, implausible values
+  // and non-integer types are rejected rather than misread
+  const struct {
+    nvmlValueType_t type;
+    nvmlValue_t value;
+    bool valid;
+  } cases[] = {
+      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 38}, true},
+      {NVML_VALUE_TYPE_UNSIGNED_LONG, {.ulVal = 38}, true},
+      {NVML_VALUE_TYPE_UNSIGNED_LONG_LONG, {.ullVal = 38}, true},
+      {NVML_VALUE_TYPE_UNSIGNED_SHORT, {.usVal = 38}, true},
+      {NVML_VALUE_TYPE_UNSIGNED_INT, {.uiVal = 0}, false},
+      {NVML_VALUE_TYPE_UNSIGNED_LONG_LONG, {.ullVal = 1ULL << 32 | 38}, false},
+      {NVML_VALUE_TYPE_SIGNED_INT, {.siVal = 38}, true},
+      {NVML_VALUE_TYPE_SIGNED_LONG_LONG, {.sllVal = 38}, true},
+      {NVML_VALUE_TYPE_SIGNED_INT, {.siVal = -38}, false},
+      {NVML_VALUE_TYPE_DOUBLE, {.dVal = 38.0}, false},
+  };
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+    mem_temp_field_sample =
+        (nvmlFieldValue_t){.valueType = cases[i].type, .value = cases[i].value, .nvmlReturn = NVML_SUCCESS};
+    unsigned temp = 42;
+    CHECK(nvidia_read_mem_temp(NULL, &temp) == cases[i].valid);
+    CHECK(temp == (cases[i].valid ? 38 : 42));
+  }
+
+  // A device reporting it is flagged once and refreshed like any other field
+  mem_temp_field_sample = (nvmlFieldValue_t){
+      .valueType = NVML_VALUE_TYPE_UNSIGNED_INT, .value = {.uiVal = 38}, .nvmlReturn = NVML_SUCCESS};
+  struct gpu_info_nvidia gpu = {0};
+  gpuinfo_nvidia_populate_static_info(&gpu.base);
+  CHECK(gpu.base.static_info.mem_temp_sensor);
+  gpuinfo_nvidia_refresh_dynamic_info(&gpu.base);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&gpu.base.dynamic_info, mem_temp));
+  CHECK(gpu.base.dynamic_info.mem_temp == 38);
+
+  // Without the field query there is no memory temperature at all
+  setup();
+  struct gpu_info_nvidia no_field = {0};
+  gpuinfo_nvidia_populate_static_info(&no_field.base);
+  CHECK(!no_field.base.static_info.mem_temp_sensor);
+  gpuinfo_nvidia_refresh_dynamic_info(&no_field.base);
+  CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&no_field.base.dynamic_info, mem_temp));
+  return true;
+}
+
+static bool hotspot_temp(void) {
+  setup();
+  nvmlDeviceGetTemperatureV = hotspot_temperature;
+  struct gpu_info_nvidia gpu = {0};
+  gpuinfo_nvidia_populate_static_info(&gpu.base);
+  CHECK(gpu.has_hotspot_temp);
+  CHECK(!GPUINFO_STATIC_FIELD_VALID(&gpu.base.static_info, temperature_hotspot_slowdown_threshold));
+  gpuinfo_nvidia_refresh_dynamic_info(&gpu.base);
+  CHECK(GPUINFO_DYNAMIC_FIELD_VALID(&gpu.base.dynamic_info, gpu_hotspot_temp));
+  CHECK(gpu.base.dynamic_info.gpu_hotspot_temp == 95);
+  return true;
+}
+
+static bool hotspot_temp_unavailable(void) {
+  // Drivers before NVML 13.4 lack the entry point; newer ones may lack the sensor
+  nvmlReturn_t (*const getters[])(nvmlDevice_t, nvmlTemperature_v1_t *) = {NULL, no_hotspot_temperature};
+  for (unsigned i = 0; i < sizeof(getters) / sizeof(*getters); ++i) {
+    setup();
+    nvmlDeviceGetTemperatureV = getters[i];
+    struct gpu_info_nvidia gpu = {0};
+    gpuinfo_nvidia_populate_static_info(&gpu.base);
+    CHECK(!gpu.has_hotspot_temp);
+    gpuinfo_nvidia_refresh_dynamic_info(&gpu.base);
+    CHECK(!GPUINFO_DYNAMIC_FIELD_VALID(&gpu.base.dynamic_info, gpu_hotspot_temp));
+  }
+  return true;
+}
+
+/* A Jetson on JetPack 6 with a card in its PCIe slot: NVML lists the GPU of nvgpu at 0000:00:00.0, where the PCIe root
+ * port of Tegra is (an NVIDIA bridge), and the card at 0001:0A:00.0, in the upper case NVML writes. A third device, for
+ * one case only, is at the address of a display controller of another vendor. */
+static const char *const nvml_bus_ids[] = {"0000:00:00.0", "0001:0A:00.0", "0002:01:00.0"};
+
+static unsigned nvml_device_count;
+
+static nvmlReturn_t device_count(unsigned *count) {
+  *count = nvml_device_count;
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t device_by_index(unsigned index, nvmlDevice_t *device) {
+  *device = (nvmlDevice_t)(uintptr_t)(index + 1);
+  return NVML_SUCCESS;
+}
+
+static nvmlReturn_t pci_info_of(nvmlDevice_t device, nvmlPciInfo_t *pci_info) {
+  memset(pci_info, 0, sizeof(*pci_info));
+  snprintf(pci_info->busIdLegacy, sizeof(pci_info->busIdLegacy), "%s", nvml_bus_ids[(uintptr_t)device - 1]);
+  return NVML_SUCCESS;
+}
+
+static bool write_fixture(const char *root, const char *file, const char *content) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", root, file);
+  FILE *fp = fopen(path, "w");
+  if (!fp)
+    return false;
+  bool ok = fputs(content, fp) >= 0;
+  return fclose(fp) == 0 && ok;
+}
+
+static bool make_fixture_dir(const char *root, const char *dir) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", root, dir);
+  return mkdir(path, 0700) == 0;
+}
+
+static int remove_fixture_entry(const char *path, const struct stat *sb, int flag, struct FTW *ftw) {
+  (void)sb;
+  (void)flag;
+  (void)ftw;
+  return remove(path);
+}
+
+/* The PCI devices of the NVML devices kept, in their order. */
+static bool enumerated(const char *expected_first, const char *expected_second, unsigned expected_count) {
+  LIST_HEAD(devices);
+  unsigned count = 99;
+  bool ok = gpuinfo_nvidia_get_device_handles(&devices, &count) && count == expected_count;
+  struct gpu_info *device;
+  unsigned i = 0;
+  list_for_each_entry(device, &devices, list) {
+    const char *expected = i++ ? expected_second : expected_first;
+    ok = ok && expected && !strcmp(device->pdev, expected);
+  }
+  struct gpu_info_nvidia *allocated, *tmp;
+  list_for_each_entry_safe(allocated, tmp, &allocations, allocate_list) {
+    list_del(&allocated->allocate_list);
+    free(allocated);
+  }
+  return ok && i == expected_count;
+}
+
+/* Where nvgpu has a GPU bound, the NVML device that is no NVIDIA display controller of the PCI bus is left to the Tegra
+ * backend; elsewhere every NVML device is kept. A build without TEGRA_SUPPORT has no such check at all, which only
+ * building it tells. */
+static bool nvgpu_duplicate(void) {
+  char root[] = "/tmp/nvtop-nvgpu-XXXXXX", link[PATH_MAX];
+  CHECK(mkdtemp(root));
+  static const char *const dirs[] = {"platform",         "platform/17000000.gpu", "gk20a",           "pci",
+                                     "pci/0000:00:00.0", "pci/0001:0a:00.0",      "pci/0002:01:00.0"};
+  for (unsigned i = 0; i < sizeof(dirs) / sizeof(*dirs); ++i)
+    CHECK(make_fixture_dir(root, dirs[i]));
+  CHECK(write_fixture(root, "gk20a/bind", ""));
+  CHECK(write_fixture(root, "pci/0000:00:00.0/vendor", "0x10de\n"));
+  CHECK(write_fixture(root, "pci/0000:00:00.0/class", "0x060400\n"));
+  CHECK(write_fixture(root, "pci/0001:0a:00.0/vendor", "0x10de\n"));
+  CHECK(write_fixture(root, "pci/0001:0a:00.0/class", "0x030000\n"));
+  CHECK(write_fixture(root, "pci/0002:01:00.0/vendor", "0x1a03\n"));
+  CHECK(write_fixture(root, "pci/0002:01:00.0/class", "0x030000\n"));
+
+  char driver_dir[PATH_MAX], pci_dir[PATH_MAX];
+  snprintf(driver_dir, sizeof(driver_dir), "%s/gk20a", root);
+  snprintf(pci_dir, sizeof(pci_dir), "%s/pci", root);
+  nvidia_nvgpu_driver_dir = driver_dir;
+  nvidia_pci_devices_dir = pci_dir;
+  libnvidia_ml_handle = (void *)1;
+  nvml_device_count = 2;
+  nvmlDeviceGetCount = device_count;
+  nvmlDeviceGetHandleByIndex = device_by_index;
+  nvmlDeviceGetPciInfo = pci_info_of;
+
+  /* The driver is loaded but has no device: both are kept. */
+  bool ok = enumerated("0000:00:00.0", "0001:0A:00.0", 2);
+  /* A device without the subsystem link of a bus device is not bound. */
+  snprintf(link, sizeof(link), "%s/gk20a/17000000.gpu", root);
+  ok = ok && symlink("../platform/17000000.gpu", link) == 0 && enumerated("0000:00:00.0", "0001:0A:00.0", 2);
+  /* Bound: the GPU of nvgpu is left out, the card is kept. */
+  ok = ok && make_fixture_dir(root, "platform/17000000.gpu/subsystem") && enumerated("0001:0A:00.0", NULL, 1);
+  /* A display controller of another vendor at the address NVML gives is no NVIDIA GPU either. */
+  nvml_device_count = 3;
+  ok = ok && enumerated("0001:0A:00.0", NULL, 1);
+  /* Without the card nothing is left, and the Tegra backend shows the GPU. */
+  nvml_device_count = 1;
+  ok = ok && enumerated(NULL, NULL, 0);
+  nvml_device_count = 2;
+  /* A system without the gk20a driver, as any other than a Jetson: every NVML device is kept. */
+  snprintf(driver_dir, sizeof(driver_dir), "%s/no-gk20a", root);
+  ok = ok && enumerated("0000:00:00.0", "0001:0A:00.0", 2);
+
+  libnvidia_ml_handle = NULL;
+  nftw(root, remove_fixture_entry, 16, FTW_DEPTH | FTW_PHYS);
+  return ok;
+}
+
+
 int main(int argc, char **argv) {
   const struct {
     const char *name;
@@ -1179,6 +1421,10 @@ int main(int argc, char **argv) {
       {"multi_fan_max", multi_fan_max},
       {"multi_fan_legacy_fallback", multi_fan_legacy_fallback},
       {"fan_count_zero", fan_count_zero},
+      {"hotspot_temp", hotspot_temp},
+      {"mem_temp_field_types", mem_temp_field_types},
+      {"nvgpu_duplicate", nvgpu_duplicate},
+      {"hotspot_temp_unavailable", hotspot_temp_unavailable},
   };
   for (unsigned i = 0; argc == 2 && i < sizeof(tests) / sizeof(*tests); ++i)
     if (!strcmp(argv[1], tests[i].name))

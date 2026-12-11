@@ -5,8 +5,8 @@ configure_file(
   "${PROJECT_BINARY_DIR}/include/nvtop/version.h"
   IMMEDIATE @ONLY)
 
-add_executable(nvtop
-  nvtop.c
+# The interface and the process information, shared with the layout preview
+set(nvtop_interface_sources
   interface.c
   interface_layout_selection.c
   interface_options.c
@@ -16,8 +16,29 @@ add_executable(nvtop
   pcie_utilization.c
   time.c
   plot.c
+  meter.c
   ini.c
 )
+if(UNIX AND NOT APPLE)
+  set(nvtop_process_info_sources get_process_info_linux.c extract_processinfo_fdinfo.c)
+elseif(APPLE)
+  set(nvtop_process_info_sources get_process_info_mac.c get_process_info_mac_utils.c extract_processinfo_mac.c)
+endif()
+
+add_executable(nvtop nvtop.c ${nvtop_interface_sources} ${nvtop_process_info_sources})
+
+if(NVTOP_BUILD_LAYOUT_PREVIEW)
+  add_executable(nvtop-layout-preview
+    layout_preview.c
+    ${nvtop_interface_sources}
+    ${nvtop_process_info_sources}
+    nvlink_nvidia_disabled.c
+  )
+  target_include_directories(nvtop-layout-preview PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+  target_compile_definitions(nvtop-layout-preview PRIVATE _GNU_SOURCE)
+  set_property(TARGET nvtop-layout-preview PROPERTY C_STANDARD 11)
+  target_link_libraries(nvtop-layout-preview PRIVATE ncurses m ${CMAKE_DL_LIBS})
+endif()
 
 check_c_source_compiles(
   "
@@ -33,6 +54,9 @@ check_c_source_compiles(
 
 if(HAS_REALLOCARRAY)
   target_compile_definitions(nvtop PRIVATE HAS_REALLOCARRAY)
+  if(NVTOP_BUILD_LAYOUT_PREVIEW)
+    target_compile_definitions(nvtop-layout-preview PRIVATE HAS_REALLOCARRAY)
+  endif()
 endif()
 
 find_package(UDev)
@@ -40,16 +64,9 @@ find_package(Systemd)
 option(USE_LIBUDEV_OVER_LIBSYSTEMD "Use libudev, even if libsystemd is present" OFF)
 
 if(UNIX AND NOT APPLE)
-  target_sources(nvtop PRIVATE
-    get_process_info_linux.c
-    extract_processinfo_fdinfo.c
-    info_messages_linux.c)
+  target_sources(nvtop PRIVATE info_messages_linux.c)
 elseif(APPLE)
-  target_sources(nvtop PRIVATE
-    get_process_info_mac.c
-    get_process_info_mac_utils.c
-    extract_processinfo_mac.c
-    info_messages_mac.c)
+  target_sources(nvtop PRIVATE info_messages_mac.c)
 endif()
 
 if(NVIDIA_SUPPORT)
@@ -83,18 +100,23 @@ if(ASCEND_SUPPORT)
   target_link_libraries(nvtop PRIVATE "${DCMI_LIBRARY}" Threads::Threads)
 endif()
 
-if(AMDGPU_SUPPORT OR RADEON_SUPPORT OR INTEL_SUPPORT OR V3D_SUPPORT)
+if(AMDGPU_SUPPORT OR RADEON_SUPPORT OR INTEL_SUPPORT OR V3D_SUPPORT OR QUALCOMM_CLOUD_AI_SUPPORT)
   if((SYSTEMD_FOUND AND UDEV_FOUND AND USE_LIBUDEV_OVER_LIBSYSTEMD) OR(NOT SYSTEMD_FOUND AND UDEV_FOUND))
-    target_compile_definitions(nvtop PRIVATE USING_LIBUDEV)
-    target_link_libraries(nvtop PRIVATE udev)
+    set(NVTOP_DEVICE_DISCOVERY_DEFINITION USING_LIBUDEV)
+    set(NVTOP_DEVICE_DISCOVERY_LIBRARY udev)
   elseif(SYSTEMD_FOUND)
-    target_compile_definitions(nvtop PRIVATE USING_LIBSYSTEMD)
-    target_link_libraries(nvtop PRIVATE systemd)
+    set(NVTOP_DEVICE_DISCOVERY_DEFINITION USING_LIBSYSTEMD)
+    set(NVTOP_DEVICE_DISCOVERY_LIBRARY systemd)
   else()
-    message(FATAL_ERROR "Neither libsystemd nor libudev were found; These are required for AMDGPU, INTEL and V3D support")
+    message(FATAL_ERROR "Neither libsystemd nor libudev were found; These are required for AMDGPU, INTEL, V3D and Qualcomm Cloud AI support")
   endif()
 
+  target_compile_definitions(nvtop PRIVATE ${NVTOP_DEVICE_DISCOVERY_DEFINITION})
+  target_link_libraries(nvtop PRIVATE ${NVTOP_DEVICE_DISCOVERY_LIBRARY})
   target_sources(nvtop PRIVATE device_discovery_linux.c)
+  # For the tests of the device discovery
+  set(NVTOP_DEVICE_DISCOVERY_DEFINITION ${NVTOP_DEVICE_DISCOVERY_DEFINITION} PARENT_SCOPE)
+  set(NVTOP_DEVICE_DISCOVERY_LIBRARY ${NVTOP_DEVICE_DISCOVERY_LIBRARY} PARENT_SCOPE)
 endif()
 
 if(AMDGPU_SUPPORT OR RADEON_SUPPORT OR INTEL_SUPPORT OR MSM_SUPPORT OR PANFROST_SUPPORT OR PANTHOR_SUPPORT)
@@ -199,15 +221,52 @@ if(INTEL_NPU_SUPPORT)
   target_sources(nvtop PRIVATE extract_npuinfo_intel.c)
 endif()
 
+# The gpu_metrics table of amdgpu, which also has the NPU of the APUs
+if(AMDGPU_SUPPORT OR AMD_NPU_SUPPORT)
+  target_sources(nvtop PRIVATE extract_gpuinfo_amdgpu_metrics.c)
+endif()
+
 if(AMD_NPU_SUPPORT)
   message(STATUS "Building with AMD NPU support")
   target_sources(nvtop PRIVATE extract_npuinfo_amd.c)
+endif()
+
+if(QUALCOMM_CLOUD_AI_SUPPORT)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "Qualcomm Cloud AI support requires Linux")
+  endif()
+  message(STATUS "Building with Qualcomm Cloud AI support")
+  target_sources(nvtop PRIVATE extract_npuinfo_qaic.c)
+  if(QUALCOMM_CLOUD_AI_QMONITOR_SUPPORT)
+    include(GNUInstallDirs)
+    target_sources(nvtop PRIVATE qmonitor/qmonitor_loader.c)
+    target_compile_definitions(nvtop PRIVATE NVTOP_HAVE_QMONITOR)
+    # An explicit installed path avoids adding a custom executable RPATH,
+    # including builds without the SDK that may load a separately built module.
+    target_compile_definitions(nvtop PRIVATE NVTOP_QMONITOR_DIR="${CMAKE_INSTALL_FULL_LIBDIR}/nvtop")
+    find_package(QMonitor QUIET)
+    if(QMonitor_FOUND)
+      add_subdirectory(qmonitor)
+      message(STATUS "Qualcomm Cloud AI: optional QMonitor module enabled")
+    else()
+      message(STATUS "Qualcomm Cloud AI: QMonitor module not built; using PCI/firmware/hwmon queries")
+    endif()
+  endif()
 endif()
 
 if(ROCKCHIP_SUPPORT)
   message(STATUS "Building with Rockchip NPU support")
 
   target_sources(nvtop PRIVATE extract_npuinfo_rockchip.c)
+endif()
+
+if(TEGRA_SUPPORT)
+  message(STATUS "Building with NVIDIA Tegra GPU support")
+  find_package(Threads REQUIRED)
+  target_sources(nvtop PRIVATE extract_gpuinfo_tegra.c)
+  target_link_libraries(nvtop PRIVATE Threads::Threads)
+  # The NVIDIA backend leaves the GPU of nvgpu to the Tegra backend.
+  target_compile_definitions(nvtop PRIVATE TEGRA_SUPPORT)
 endif()
 
 if(METAX_SUPPORT)
@@ -246,6 +305,9 @@ target_include_directories(nvtop PRIVATE
 find_package(Sanitizers)
 
 add_sanitizers(nvtop)
+if(NVTOP_BUILD_LAYOUT_PREVIEW)
+  add_sanitizers(nvtop-layout-preview)
+endif()
 
 set_property(TARGET nvtop PROPERTY C_STANDARD 11)
 

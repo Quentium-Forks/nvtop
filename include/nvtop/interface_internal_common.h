@@ -26,6 +26,7 @@
 #include "nvtop/extract_gpuinfo_common.h"
 #include "nvtop/interface_options.h"
 #include "nvtop/interface_ring_buffer.h"
+#include "nvtop/plot.h"
 #include "nvtop/time.h"
 
 #include <ncurses.h>
@@ -44,6 +45,7 @@ enum nvtop_option_window_state {
   nvtop_option_state_hidden,
   nvtop_option_state_kill,
   nvtop_option_state_sort_by,
+  nvtop_option_state_filter,
 };
 
 enum interface_color {
@@ -57,10 +59,14 @@ enum interface_color {
   gpu_mem_plot_color,
   gpu_plot_color_3,
   gpu_plot_color_4,
+  bar_effective_green_color,
+  bar_effective_yellow_color,
+  bar_effective_red_color,
 };
 
 struct device_window {
   WINDOW *name_win; // Name of the GPU
+  // These utilization windows also serve the backend-selected HVX/HMX bars.
   WINDOW *gpu_util_enc_dec;
   WINDOW *gpu_util_no_enc_or_dec;
   WINDOW *gpu_util_no_enc_and_dec;
@@ -71,7 +77,6 @@ struct device_window {
   WINDOW *decode_util;
   WINDOW *encdec_util;
   WINDOW *fan_speed;
-  WINDOW *temperature;
   WINDOW *power_info;
   WINDOW *ecc_info;
   WINDOW *gpu_clock_info;
@@ -98,12 +103,25 @@ static const unsigned int option_window_size = 13;
 struct option_window {
   enum nvtop_option_window_state state;
   enum nvtop_option_window_state previous_state;
+  // What the shortcuts were last drawn for besides the state: they change with
+  // the process list visibility and the applied filter.
+  bool previous_list_shown;
+  bool previous_filter_shown;
   unsigned int selected_row;
   unsigned int offset;
   WINDOW *option_win;
   bool last_key_was_number;
   unsigned int input_number;
 };
+
+struct text_entry_position {
+  size_t cursor;
+  size_t offset;
+};
+
+// Shared ASCII text editing and a viewport that keeps the cursor visible.
+bool interface_edit_text(char *text, size_t capacity, struct text_entry_position *position, int key);
+void interface_draw_text_entry(WINDOW *window, const char *text, struct text_entry_position *position, int width);
 
 struct process_window {
   unsigned offset;
@@ -112,12 +130,15 @@ struct process_window {
   WINDOW *process_with_option_win;
   unsigned selected_row;
   pid_t selected_pid;
+  char filter[64]; // Live filter query, empty string when no process is filtered out
+  struct text_entry_position filter_position;
   struct option_window option_window;
 };
 
 struct plot_window {
   size_t num_data;
   double *data;
+  struct nvtop_braille_plot braille; // Braille renderer state, sized for plot_window
   WINDOW *win;
   WINDOW *plot_window;
   unsigned num_devices_to_plot;
@@ -142,11 +163,22 @@ struct setup_window {
   WINDOW *single;
   WINDOW *split[2];
   unsigned options_selected[2];
+  // Text option (Hide users, Show only user) being edited in the process list section
+  bool editing_text;
+  bool text_invalid;
+  unsigned text_option;
+  char text_edit[256];
+  struct text_entry_position text_position;
 };
 
 // Keep gpu information every 1 second for 10 minutes
 struct nvtop_interface {
   nvtop_interface_option options;
+  // The options the windows were last laid out with: setup edits the options
+  // directly, and they reach the layout once it closes. Its per-device options
+  // are a copy, applied_gpu_opts, for every device.
+  nvtop_interface_option applied_options;
+  nvtop_interface_gpu_opts *applied_gpu_opts;
   unsigned total_dev_count;
   unsigned monitored_dev_count;
   struct device_window *devices_win;
@@ -155,15 +187,35 @@ struct nvtop_interface {
   unsigned num_plots;
   unsigned extra_info_rows;            // Rows the current layout reserves for the extra GPU info bar
   unsigned char extra_info_option_sig; // Options the current extra info layout was built for
+  bool relayout_pending;               // Lay the windows out again on the next draw (set when setup closes)
   struct plot_window *plots;
   interface_ring_buffer saved_data_ring;
   struct setup_window setup_win;
+  bool colors_initialized; // Colors were set up at startup (changing the option needs a restart)
+  // SR-IOV root device number of each device, indexed like
+  // options.gpu_specific_opts (see interface_compute_sriov_roots()).
+  // NULL when there is no SR-IOV VF.
+  int *sriov_root;
+  bool has_monitored_sriov_vf; // At least one monitored device is an SR-IOV VF
 };
+
+// SR-IOV root device number of the device gpu_specific_opts[opts_idx]
+static inline int interface_sriov_root(const struct nvtop_interface *interface, unsigned opts_idx) {
+  return interface->sriov_root ? interface->sriov_root[opts_idx] : SRIOV_ROOT_NONE;
+}
+
+// Whether the graphical meter style can actually be drawn. The meters only use
+// the 8 ANSI colors, so they need the colors set up at startup, at least 8
+// terminal colors and enough initialized color pairs; otherwise the legacy
+// meters are used.
+static inline bool interface_supports_graphical_meters(const struct nvtop_interface *interface) {
+  return interface->options.meter_style == nvtop_meter_style_graphical && interface->colors_initialized &&
+         COLORS >= 8 && COLOR_PAIRS > bar_effective_red_color;
+}
 
 enum device_field {
   device_name = 0,
   device_fan_speed,
-  device_temperature,
   device_power,
   device_ecc,
   device_pcie,
@@ -173,6 +225,9 @@ enum device_field {
   device_extra_info,
   device_field_count,
 };
+
+// Draw the hostname right-aligned in the shortcut bar, if there is room left for it
+void draw_shortcut_bar_hostname(WINDOW *win);
 
 inline void set_attribute_between(WINDOW *win, int startY, int startX, int endX, attr_t attr, short pair) {
   int rows, cols;

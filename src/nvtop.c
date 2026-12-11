@@ -27,6 +27,7 @@
 #include "nvtop/time.h"
 #include "nvtop/version.h"
 
+#include <fcntl.h>
 #include <getopt.h>
 #include <ncurses.h>
 #include <signal.h>
@@ -38,6 +39,9 @@
 #include <unistd.h>
 
 #include <locale.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 static volatile sig_atomic_t signal_exit = 0;
 static volatile sig_atomic_t signal_resize_win = 0;
@@ -58,36 +62,75 @@ static void cont_handler(int signum) {
   signal_cont_received = 1;
 }
 
-static const char helpstring[] = "Available options:\n"
-                                 "  -d --delay                : Select the refresh rate (1 == 0.1s)\n"
-                                 "  -v --version              : Print the version and exit\n"
-                                 "  -c --config-file          : Provide a custom config file location to load/save "
-                                 "preferences\n"
-                                 "  -p --no-plot              : Disable bar plot\n"
-                                 "  -P --no-processes         : Disable process list\n"
-                                 "  -u --dynamic-memory-units : Scale process memory units automatically\n"
-                                 "  -M --system-memory        : Show the system RAM instead of the device memory for "
-                                 "devices sharing their memory with the host (interactive mode)\n"
-                                 "  -r --reverse-abs          : Reverse abscissa: plot the recent data left and "
-                                 "older on the right\n"
-                                 "  -C --no-color             : No colors\n"
-                                 "line information\n"
-                                 "  -f --freedom-unit         : Use fahrenheit\n"
-                                 "  -i --gpu-info             : Show dynamic GPU info bar (clock domains, NVLink "
-                                 "errors)\n"
-                                 "  -X --all-info             : Also show static GPU specs and the secondary clock "
-                                 "domains\n"
-                                 "  -E --encode-hide          : Set encode/decode auto hide time in seconds "
-                                 "(default 30s, negative = always on screen)\n"
-                                 "  -h --help                 : Print help and exit\n"
-                                 "  -s --snapshot             : Output the current gpu stats without ncurses"
-                                 "(useful for scripting)\n"
-                                 "  -l --loop                 : Output the current gpu stats without ncurses in a loop\n";
+static FILE *open_snapshot_output(void) {
+  fflush(stdout);
+  int fd = dup(STDOUT_FILENO);
+  if (fd < 0)
+    return NULL;
+  FILE *output = fdopen(fd, "w");
+  if (!output) {
+    close(fd);
+    return NULL;
+  }
+  // Keep diagnostics from SDKs on stderr, including logs from asynchronous
+  // workers. Snapshot JSON uses the saved stream for the entire backend
+  // lifetime; never switch stdout around individual queries or writes.
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+    fclose(output);
+    return NULL;
+  }
+  return output;
+}
+
+static void close_snapshot_output(FILE *output) {
+  if (!output)
+    return;
+  // Backends have stopped before restoring stdout. Flush any buffered SDK
+  // diagnostics while their destination is still stderr.
+  fflush(stdout);
+  dup2(fileno(output), STDOUT_FILENO);
+  fclose(output);
+}
+
+static const char helpstring[] =
+    "Available options:\n"
+    "  -d --delay                : Select the refresh rate (1 == 0.1s)\n"
+    "  -v --version              : Print the version and exit\n"
+    "  -c --config-file          : Provide a custom config file location to load/save "
+    "preferences\n"
+    "  -p --no-plot              : Disable bar plot\n"
+    "     --no-headers           : Hide device headers\n"
+    "  -P --no-processes         : Disable process list\n"
+    "  -u --dynamic-memory-units : Scale process memory units automatically\n"
+    "  -M --system-memory        : Show the system RAM instead of the device memory for "
+    "devices sharing their memory with the host (interactive mode)\n"
+    "  -r --reverse-abs          : Reverse abscissa: plot the recent data left and "
+    "older on the right\n"
+    "  -C --no-color             : No colors\n"
+    "line information\n"
+    "  -f --freedom-unit         : Use fahrenheit\n"
+    "  -i --gpu-info             : Show dynamic GPU info bar (clock domains, NVLink "
+    "errors)\n"
+    "  -X --all-info             : Also show static GPU specs and the secondary clock "
+    "domains\n"
+    "  -E --encode-hide          : Set encode/decode auto hide time in seconds "
+    "(default 30s, negative = always on screen)\n"
+    "  -L --legacy-plot          : Use the legacy ncurses line plot style\n"
+    "  -B --legacy-bars          : Use the legacy bracketed utilization meters\n"
+    "  -h --help                 : Print help and exit\n"
+    "  -s --snapshot             : Output the current gpu stats without ncurses"
+    "(useful for scripting)\n"
+    "  -l --loop                 : Output the current gpu stats without ncurses in a loop\n"
+    "  -t --type                 : Show only processes of this type: graphics, compute or all\n"
+    "     --user                 : Show only the processes of this user\n"
+    "  -U --hide-user            : Hide the processes of these comma separated users\n";
 
 static const char versionString[] = "nvtop version " NVTOP_VERSION_STRING;
 
 // Backends that provide HVX/HMX metrics get the NPU-specific default plots.
-static const char *const npu_plot_vendor_names[] = {"QCOM-NPU"};
+// Static info is not populated yet here, so match the gpu_vendor .name of
+// extract_npuinfo_qualcomm.c and extract_npuinfo_qaic.c.
+static const char *const npu_plot_vendor_names[] = {"QCOM-NPU", "Qualcomm Cloud AI"};
 
 static bool vendor_uses_npu_plots(const struct gpu_vendor *vendor) {
   if (!vendor->name)
@@ -98,6 +141,9 @@ static bool vendor_uses_npu_plots(const struct gpu_vendor *vendor) {
   }
   return false;
 }
+
+// Long-only options take a value past any short option character
+enum { OPT_USER = 256 };
 
 static const struct option long_opts[] = {
     {.name = "delay", .has_arg = required_argument, .flag = NULL, .val = 'd'},
@@ -111,16 +157,36 @@ static const struct option long_opts[] = {
     {.name = "all-info", .has_arg = no_argument, .flag = NULL, .val = 'X'},
     {.name = "encode-hide", .has_arg = required_argument, .flag = NULL, .val = 'E'},
     {.name = "no-plot", .has_arg = no_argument, .flag = NULL, .val = 'p'},
+    {.name = "no-headers", .has_arg = no_argument, .flag = NULL, .val = 'H'},
     {.name = "no-processes", .has_arg = no_argument, .flag = NULL, .val = 'P'},
     {.name = "dynamic-memory-units", .has_arg = no_argument, .flag = NULL, .val = 'u'},
     {.name = "system-memory", .has_arg = no_argument, .flag = NULL, .val = 'M'},
     {.name = "reverse-abs", .has_arg = no_argument, .flag = NULL, .val = 'r'},
+    {.name = "legacy-plot", .has_arg = no_argument, .flag = NULL, .val = 'L'},
+    {.name = "legacy-bars", .has_arg = no_argument, .flag = NULL, .val = 'B'},
     {.name = "snapshot", .has_arg = no_argument, .flag = NULL, .val = 's'},
     {.name = "loop", .has_arg = no_argument, .flag = NULL, .val = 'l'},
+    {.name = "type", .has_arg = required_argument, .flag = NULL, .val = 't'},
+    {.name = "user", .has_arg = required_argument, .flag = NULL, .val = OPT_USER},
+    {.name = "hide-user", .has_arg = required_argument, .flag = NULL, .val = 'U'},
     {0, 0, 0, 0},
 };
 
-static const char opts[] = "hvd:c:CfE:pPrislXuM";
+static const char opts[] = "hvd:c:CfE:pPrislXuMLBt:U:";
+
+// Some backends keep many file descriptors open, e.g. Intel xe opens a perf
+// counter per engine and per SR-IOV function, which can go past the usual soft
+// limit of 1024. Raise the soft limit to the hard limit, which needs no
+// privileges. On failure the limit is left as it was.
+static void raise_open_files_limit(void) {
+#ifdef __linux__
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+    limit.rlim_cur = limit.rlim_max;
+    (void)setrlimit(RLIMIT_NOFILE, &limit);
+  }
+#endif
+}
 
 int main(int argc, char **argv) {
   (void)setlocale(LC_CTYPE, "");
@@ -131,9 +197,12 @@ int main(int argc, char **argv) {
   bool no_color_option = false;
   bool use_fahrenheit_option = false;
   bool hide_plot_option = false;
+  bool hide_headers_option = false;
   bool hide_processes_option = false;
   bool show_system_memory_option = false;
   bool reverse_plot_direction_option = false;
+  bool legacy_plot_option = false;
+  bool legacy_bars_option = false;
   bool encode_decode_timer_option_set = false;
   bool show_gpu_info_bar = false;
   bool show_all_info_bar = false;
@@ -142,6 +211,10 @@ int main(int argc, char **argv) {
   bool loop_snapshot = false;
   double encode_decode_hide_time = -1.;
   char *custom_config_file_path = NULL;
+  char *filter_user_option = NULL;
+  char *hide_users_option = NULL;
+  nvtop_interface_option process_filter_options = {.show_graphical_processes = true, .show_compute_processes = true};
+  bool filter_type_option_set = false;
   while (true) {
     int optchar = getopt_long(argc, argv, opts, long_opts, NULL);
     if (optchar == -1)
@@ -197,6 +270,9 @@ int main(int argc, char **argv) {
     case 'p':
       hide_plot_option = true;
       break;
+    case 'H': // --no-headers
+      hide_headers_option = true;
+      break;
     case 'P':
       hide_processes_option = true;
       break;
@@ -209,11 +285,42 @@ int main(int argc, char **argv) {
     case 'r':
       reverse_plot_direction_option = true;
       break;
+    case 'L':
+      legacy_plot_option = true;
+      break;
+    case 'B':
+      legacy_bars_option = true;
+      break;
     case 's':
       show_snapshot = true;
       break;
     case 'l':
       loop_snapshot = true;
+      break;
+    case 't':
+      if (strcmp(optarg, "graphics") != 0 && strcmp(optarg, "compute") != 0 && strcmp(optarg, "all") != 0) {
+        fprintf(stderr, "Error: The process type must be one of graphics, compute or all\n");
+        exit(EXIT_FAILURE);
+      }
+      process_filter_options.show_graphical_processes = strcmp(optarg, "compute") != 0;
+      process_filter_options.show_compute_processes = strcmp(optarg, "graphics") != 0;
+      filter_type_option_set = true;
+      break;
+    case OPT_USER:
+      filter_user_option = optarg;
+      if (!interface_set_filter_user(&process_filter_options, optarg)) {
+        fprintf(stderr, "Error: --user requires a name without whitespace (maximum %zu characters)\n",
+                sizeof(process_filter_options.filter_user_name) - 1);
+        exit(EXIT_FAILURE);
+      }
+      break;
+    case 'U':
+      hide_users_option = optarg;
+      if (!interface_set_hidden_users(&process_filter_options, optarg)) {
+        fprintf(stderr, "Error: --hide-user requires nonempty names separated by commas (maximum %zu characters)\n",
+                sizeof(process_filter_options.hide_user_names) - 1);
+        exit(EXIT_FAILURE);
+      }
       break;
     case ':':
     case '?':
@@ -221,6 +328,15 @@ int main(int argc, char **argv) {
       case 'd':
         fprintf(stderr, "Error: The delay option takes a positive value "
                         "representing tenths of seconds\n");
+        break;
+      case 't':
+        fprintf(stderr, "Error: --type requires one of graphics, compute or all\n");
+        break;
+      case OPT_USER:
+        fprintf(stderr, "Error: --user requires a user name\n");
+        break;
+      case 'U':
+        fprintf(stderr, "Error: --hide-user requires a comma separated list of user names\n");
         break;
       default:
         fprintf(stderr, "Unhandled error in getopt missing argument\n");
@@ -257,17 +373,32 @@ int main(int argc, char **argv) {
     exit(EXIT_FAILURE);
   }
 
+  raise_open_files_limit();
+  FILE *snapshot_output = NULL;
+  if (show_snapshot || loop_snapshot) {
+    snapshot_output = open_snapshot_output();
+    if (!snapshot_output) {
+      perror("Cannot prepare snapshot output");
+      return EXIT_FAILURE;
+    }
+  }
   unsigned allDevCount = 0;
   LIST_HEAD(monitoredGpus);
   LIST_HEAD(nonMonitoredGpus);
-  if (!gpuinfo_init_info_extraction(&allDevCount, &monitoredGpus))
+  if (!gpuinfo_init_info_extraction(&allDevCount, &monitoredGpus)) {
+    close_snapshot_output(snapshot_output);
     return EXIT_FAILURE;
+  }
   if (allDevCount == 0) {
-    fprintf(stdout, "No GPU to monitor.\n");
+    fprintf(snapshot_output ? snapshot_output : stdout, "No GPU to monitor.\n");
+    close_snapshot_output(snapshot_output);
     return EXIT_SUCCESS;
   }
 
   if (show_snapshot || loop_snapshot) {
+    struct gpu_info *device;
+    list_for_each_entry(device, &monitoredGpus, list)
+      gpuinfo_set_device_monitored(device, true);
     gpuinfo_populate_static_infos(&monitoredGpus);
 
     // Always do a refresh followed by a short sleep to have valid cycle based
@@ -289,13 +420,23 @@ int main(int argc, char **argv) {
       sleep(sec > 0 ? sec : 1);
 #endif
       gpuinfo_refresh_dynamic_info(&monitoredGpus);
+      if (gpuinfo_exit_request())
+        break;
       gpuinfo_refresh_processes(&monitoredGpus);
       gpuinfo_utilisation_rate(&monitoredGpus);
       gpuinfo_fix_dynamic_info_from_process_info(&monitoredGpus);
-      print_snapshot(&monitoredGpus, use_fahrenheit_option, hide_processes_option);
+      print_snapshot(snapshot_output, &monitoredGpus, use_fahrenheit_option, hide_processes_option,
+                     &process_filter_options);
+      // Deliver JSON to pipes before waiting for SDK workers during shutdown.
+      fflush(snapshot_output);
     } while (loop_snapshot && !signal_exit);
 
     gpuinfo_shutdown_info_extraction(&monitoredGpus);
+    close_snapshot_output(snapshot_output);
+    if (gpuinfo_exit_request()) {
+      fprintf(stderr, "%s\n", gpuinfo_exit_request());
+      return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
   }
 
@@ -325,15 +466,25 @@ int main(int argc, char **argv) {
     allDevicesOptions.process_fields_displayed =
         process_remove_field_to_display(process_field_count, allDevicesOptions.process_fields_displayed);
   }
+  interface_normalize_process_sort(&allDevicesOptions, allDevicesOptions.process_fields_displayed);
   if (no_color_option)
     allDevicesOptions.use_color = false;
-  if (hide_plot_option) {
-    for (unsigned i = 0; i < allDevCount; ++i) {
-      allDevicesOptions.gpu_specific_opts[i].to_draw = 0;
-    }
-  }
+  if (hide_plot_option)
+    allDevicesOptions.hide_plots = true;
+  if (hide_headers_option)
+    allDevicesOptions.hide_device_headers = true;
   if (hide_processes_option)
     allDevicesOptions.hide_processes_list = true;
+  if (filter_type_option_set) {
+    allDevicesOptions.show_graphical_processes = process_filter_options.show_graphical_processes;
+    allDevicesOptions.show_compute_processes = process_filter_options.show_compute_processes;
+  }
+  if (filter_user_option)
+    snprintf(allDevicesOptions.filter_user_name, sizeof(allDevicesOptions.filter_user_name), "%s",
+             process_filter_options.filter_user_name);
+  if (hide_users_option)
+    snprintf(allDevicesOptions.hide_user_names, sizeof(allDevicesOptions.hide_user_names), "%s",
+             process_filter_options.hide_user_names);
   if (encode_decode_timer_option_set) {
     allDevicesOptions.encode_decode_hiding_timer = encode_decode_hide_time;
     if (allDevicesOptions.encode_decode_hiding_timer < 0.)
@@ -341,6 +492,10 @@ int main(int argc, char **argv) {
   }
   if (reverse_plot_direction_option)
     allDevicesOptions.plot_left_to_right = true;
+  if (legacy_plot_option)
+    allDevicesOptions.plot_style = nvtop_plot_style_line;
+  if (legacy_bars_option)
+    allDevicesOptions.meter_style = nvtop_meter_style_legacy;
   if (use_fahrenheit_option)
     allDevicesOptions.temperature_in_fahrenheit = true;
   if (update_interval_option_set)
@@ -364,6 +519,7 @@ int main(int argc, char **argv) {
   // Probe for NVLink and ECC support before layout computation
   nvtop_probe_nvlink_list(&monitoredGpus);
   nvtop_probe_ecc_list(&monitoredGpus);
+  nvtop_probe_mem_temp_list(&monitoredGpus);
 
   if (allDevicesOptions.show_startup_messages) {
     bool dont_show_again = show_information_messages(numWarningMessages, warningMessages);
@@ -387,14 +543,17 @@ int main(int argc, char **argv) {
       signal_cont_received = 0;
       update_window_size_to_terminal_size(interface);
     }
-    // Probe NVLink state and ECC support BEFORE monitored-set-change check, so
-    // that any_device_has_nvlink_active / any_device_has_ecc are set before
-    // initialize_all_windows() reads them for layout decisions.
+    // Keep the NVLink, ECC and memory temperature probes up to date for the
+    // current monitored set. When the monitored set changes, the check below
+    // re-probes the new set itself before rebuilding the windows.
     nvtop_probe_nvlink_list(&monitoredGpus);
     nvtop_probe_ecc_list(&monitoredGpus);
+    nvtop_probe_mem_temp_list(&monitoredGpus);
     interface_check_monitored_gpu_change(&interface, allDevCount, &numMonitoredGpus, &monitoredGpus, &nonMonitoredGpus);
     if (time_slept >= interface_update_interval(interface)) {
       gpuinfo_refresh_dynamic_info(&monitoredGpus);
+      if (gpuinfo_exit_request())
+        break;
       if (!interface_freeze_processes(interface)) {
         gpuinfo_refresh_processes(&monitoredGpus);
         gpuinfo_utilisation_rate(&monitoredGpus);
@@ -420,19 +579,30 @@ int main(int argc, char **argv) {
     int input_char = getch();
     nvtop_get_current_time(&time_after_sleep);
     time_slept += nvtop_difftime(time_before_sleep, time_after_sleep) * 1000;
-    switch (input_char) {
-    case 27: // ESC
-    {
+    // An ESC followed by another key is an Alt combination: ignore it, also
+    // while typing, so that it neither applies nor edits the text.
+    if (input_char == 27) {
       timeout(0);
-      int in = getch();
-      if (in == ERR) { // ESC alone
-        if (is_escape_for_quit(interface))
-          signal_exit = 1;
-        else
-          interface_key(27, interface);
-      }
-      // else ALT key
-    } break;
+      int next = getch();
+      // A resize right after ESC is not an Alt combination: keep it for the
+      // next iteration and handle the ESC alone.
+      if (next == KEY_RESIZE)
+        ungetch(next);
+      else if (next != ERR)
+        continue;
+    }
+    // Text editors consume keys such as q before they reach the main shortcuts.
+    if (interface_is_typing_text(interface) && input_char != ERR && input_char != KEY_RESIZE) {
+      interface_key(input_char, interface);
+      continue;
+    }
+    switch (input_char) {
+    case 27: // ESC alone
+      if (is_escape_for_quit(interface) && !interface_escape_clears_filter(interface))
+        signal_exit = 1;
+      else
+        interface_key(27, interface);
+      break;
     case KEY_F(10):
       if (is_escape_for_quit(interface))
         signal_exit = 1;
@@ -444,6 +614,8 @@ int main(int argc, char **argv) {
       update_window_size_to_terminal_size(interface);
       break;
     case KEY_F(2):
+    case KEY_F(4):
+    case '/':
     case KEY_F(5):
     case KEY_F(9):
     case KEY_F(6):
@@ -484,5 +656,9 @@ int main(int argc, char **argv) {
   clean_ncurses(interface);
   gpuinfo_shutdown_info_extraction(&monitoredGpus);
 
+  if (gpuinfo_exit_request()) {
+    fprintf(stderr, "%s\n", gpuinfo_exit_request());
+    return EXIT_FAILURE;
+  }
   return EXIT_SUCCESS;
 }

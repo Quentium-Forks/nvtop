@@ -32,6 +32,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef TEGRA_SUPPORT
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 // We do NOT include nvml.h — nvtop uses dlsym function pointers for all NVML
 // functions, and including nvml.h would conflict with those declarations.
 // Instead, we manually declare nvmlFieldValue_t and its dependencies here.
@@ -102,6 +108,9 @@ typedef struct nvmlFieldValue_st {
 #endif
 #ifndef NVML_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL
 #define NVML_FI_DEV_NVLINK_CRC_DATA_ERROR_COUNT_TOTAL 45
+#endif
+#ifndef NVML_FI_DEV_MEMORY_TEMP
+#define NVML_FI_DEV_MEMORY_TEMP 82
 #endif
 #ifndef NVML_FI_DEV_NVLINK_ECC_DATA_ERROR_COUNT_TOTAL
 #define NVML_FI_DEV_NVLINK_ECC_DATA_ERROR_COUNT_TOTAL 160
@@ -232,7 +241,17 @@ static nvmlReturn_t (*nvmlDeviceGetFanSpeed_v2)(nvmlDevice_t device, unsigned in
 
 typedef enum {
   NVML_TEMPERATURE_GPU = 0,
+  NVML_TEMPERATURE_GPU_MAX = 1, // Hottest part of the GPU die (hotspot), since NVML 13.4
 } nvmlTemperatureSensors_t;
+
+typedef struct {
+  unsigned int version;
+  nvmlTemperatureSensors_t sensorType;
+  int temperature;
+} nvmlTemperature_v1_t;
+
+// Optional, absent from older drivers
+static nvmlReturn_t (*nvmlDeviceGetTemperatureV)(nvmlDevice_t device, nvmlTemperature_v1_t *temperature);
 
 typedef enum {
   NVML_MEMORY_ERROR_TYPE_CORRECTED = 0,
@@ -598,11 +617,12 @@ static const char *local_error_string = didnt_call_gpuinfo_init;
 
 // Processes GPU Utilization
 
-// Reads a single unsigned NVML field value, widening the member identified by
-// valueType. Missing entry points, failed queries and other value types leave
-// the output untouched.
-static bool gpuinfo_nvidia_get_field_value_u64(nvmlDevice_t device, unsigned int field_id, unsigned int scope_id,
-                                               unsigned long long *value) {
+// Reads a single integer NVML field value, widening the member identified by
+// valueType. NVML does not document the type of most fields, so every integer
+// type is accepted; unsigned values beyond LLONG_MAX are capped to it. Missing
+// entry points, failed queries and non-integer types leave the output untouched.
+static bool gpuinfo_nvidia_get_field_value_ll(nvmlDevice_t device, unsigned int field_id, unsigned int scope_id,
+                                              long long *value) {
   if (!nvmlDeviceGetFieldValues)
     return false;
   nvmlFieldValue_t field = {0};
@@ -611,14 +631,20 @@ static bool gpuinfo_nvidia_get_field_value_u64(nvmlDevice_t device, unsigned int
   if (nvmlDeviceGetFieldValues(device, 1, &field) != NVML_SUCCESS || field.nvmlReturn != NVML_SUCCESS)
     return false;
   switch (field.valueType) {
+  case NVML_VALUE_TYPE_SIGNED_INT:
+    *value = field.value.siVal;
+    break;
+  case NVML_VALUE_TYPE_SIGNED_LONG_LONG:
+    *value = field.value.sllVal;
+    break;
   case NVML_VALUE_TYPE_UNSIGNED_INT:
     *value = field.value.uiVal;
     break;
   case NVML_VALUE_TYPE_UNSIGNED_LONG:
-    *value = field.value.ulVal;
+    *value = field.value.ulVal > LLONG_MAX ? LLONG_MAX : (long long)field.value.ulVal;
     break;
   case NVML_VALUE_TYPE_UNSIGNED_LONG_LONG:
-    *value = field.value.ullVal;
+    *value = field.value.ullVal > LLONG_MAX ? LLONG_MAX : (long long)field.value.ullVal;
     break;
   case NVML_VALUE_TYPE_UNSIGNED_SHORT:
     *value = field.value.usVal;
@@ -632,10 +658,10 @@ static bool gpuinfo_nvidia_get_field_value_u64(nvmlDevice_t device, unsigned int
 // Number of NVLink-C2C links the GPU is attached over. The C2C mode query only
 // says whether the attachment is enabled; the link count is what the header can
 // display in place of a PCIe link. Devices without a C2C attach report either a
-// failed query or a count of zero, and both mean "no links".
+// failed query or a count of zero (or below), and all mean "no links".
 static unsigned gpuinfo_nvidia_c2c_link_count(nvmlDevice_t device) {
-  unsigned long long count = 0;
-  if (!gpuinfo_nvidia_get_field_value_u64(device, NVML_FI_DEV_C2C_LINK_COUNT, 0, &count))
+  long long count = 0;
+  if (!gpuinfo_nvidia_get_field_value_ll(device, NVML_FI_DEV_C2C_LINK_COUNT, 0, &count) || count <= 0)
     return 0;
   return count > UINT_MAX ? UINT_MAX : (unsigned)count;
 }
@@ -674,6 +700,7 @@ struct gpu_info_nvidia {
   NvPhysicalGpuHandle nvapihandle; // NULL unless NvAPI resolved this same GPU
   unsigned int nvapi_clocks_version; // NvAPI clock layout that matched NVML, 0 until one does
   bool isInMigMode;
+  bool has_hotspot_temp; // NVML reports the NVML_TEMPERATURE_GPU_MAX sensor
   unsigned long long last_utilization_timestamp;
 
   // NVLink throughput via NVML API (data counters, aggregate across all links)
@@ -926,6 +953,8 @@ static bool gpuinfo_nvidia_init_with_lib(const char *libname) {
   // These ones might not be available
   nvmlDeviceGetProcessUtilization = dlsym(libnvidia_ml_handle, "nvmlDeviceGetProcessUtilization");
   nvmlDeviceGetMigMode = dlsym(libnvidia_ml_handle, "nvmlDeviceGetMigMode");
+  // Hotspot temperature, since NVML 13.4
+  nvmlDeviceGetTemperatureV = dlsym(libnvidia_ml_handle, "nvmlDeviceGetTemperatureV");
 
   // NVLink functions (optional - not available on all drivers/hardware)
   nvmlDeviceGetNvLinkState = dlsym(libnvidia_ml_handle, "nvmlDeviceGetNvLinkState");
@@ -998,10 +1027,83 @@ static const char *gpuinfo_nvidia_last_error_string(void) {
   }
 }
 
+#ifdef TEGRA_SUPPORT
+// Linux for Tegra up to JetPack 6 drives the integrated GPU of Jetson modules
+// with nvgpu, which the Tegra backend reports. The NVML of JetPack 6 lists that
+// GPU too, answers almost none of the queries for it, and gives it a PCI
+// address although it is not on PCI: it would be shown twice. So, where nvgpu
+// has a GPU bound, an NVML device is only kept when an NVIDIA display
+// controller is at its PCI address. Without nvgpu, as on Jetson Thor where
+// OpenRM drives the GPU, every NVML device is kept: this backend is the only
+// one to report it. The tests point these paths elsewhere.
+static const char *nvidia_nvgpu_driver_dir = "/sys/bus/platform/drivers/gk20a";
+static const char *nvidia_pci_devices_dir = "/sys/bus/pci/devices";
+
+// Whether a device is bound to nvgpu: the devices bound to a driver are the
+// links of its directory to a device of a bus.
+static bool gpuinfo_nvidia_nvgpu_bound(void) {
+  DIR *dir = opendir(nvidia_nvgpu_driver_dir);
+  if (!dir)
+    return false;
+  bool bound = false;
+  struct dirent *entry;
+  while (!bound && (entry = readdir(dir))) {
+    char link_path[PATH_MAX], subsystem_path[PATH_MAX];
+    struct stat link_stat;
+    if (entry->d_name[0] == '.' ||
+        snprintf(link_path, sizeof(link_path), "%s/%s", nvidia_nvgpu_driver_dir, entry->d_name) >=
+            (int)sizeof(link_path) ||
+        snprintf(subsystem_path, sizeof(subsystem_path), "%s/subsystem", link_path) >= (int)sizeof(subsystem_path))
+      continue;
+    bound = lstat(link_path, &link_stat) == 0 && S_ISLNK(link_stat.st_mode) && access(subsystem_path, F_OK) == 0;
+  }
+  closedir(dir);
+  return bound;
+}
+
+// A hexadecimal attribute of a PCI device, such as 0x10de in its vendor file.
+static bool gpuinfo_nvidia_read_pci_hex(const char *pdev, const char *attribute, unsigned long *value) {
+  char path[PATH_MAX], line[32];
+  if (snprintf(path, sizeof(path), "%s/%s/%s", nvidia_pci_devices_dir, pdev, attribute) >= (int)sizeof(path))
+    return false;
+  FILE *file = fopen(path, "r");
+  if (!file)
+    return false;
+  bool read = fgets(line, sizeof(line), file) != NULL;
+  fclose(file);
+  if (!read)
+    return false;
+  char *end;
+  errno = 0;
+  *value = strtoul(line, &end, 16);
+  return !errno && end != line;
+}
+
+// Whether an NVIDIA display controller is at the PCI address NVML gives. The
+// class matters: the PCIe root ports of Tegra are NVIDIA devices too.
+static bool gpuinfo_nvidia_is_pci_gpu(const nvmlPciInfo_t *pci_info) {
+  char bus_id[sizeof(pci_info->busIdLegacy) + 1], pdev[32];
+  unsigned domain, bus, device, function;
+  unsigned long vendor, class;
+  memcpy(bus_id, pci_info->busIdLegacy, sizeof(pci_info->busIdLegacy));
+  bus_id[sizeof(pci_info->busIdLegacy)] = '\0';
+  // NVML writes the address in upper case, sysfs names it in lower case.
+  if (sscanf(bus_id, "%x:%x:%x.%x", &domain, &bus, &device, &function) != 4)
+    return false;
+  snprintf(pdev, sizeof(pdev), "%04x:%02x:%02x.%x", domain, bus, device, function);
+  return gpuinfo_nvidia_read_pci_hex(pdev, "vendor", &vendor) && vendor == 0x10de &&
+         gpuinfo_nvidia_read_pci_hex(pdev, "class", &class) && (class >> 16) == 0x03;
+}
+#endif
+
 static bool gpuinfo_nvidia_get_device_handles(struct list_head *devices, unsigned *count) {
 
   if (!libnvidia_ml_handle)
     return false;
+
+#ifdef TEGRA_SUPPORT
+  bool nvgpu_bound = gpuinfo_nvidia_nvgpu_bound();
+#endif
 
   unsigned num_devices;
   last_nvml_return_status = nvmlDeviceGetCount(&num_devices);
@@ -1023,6 +1125,11 @@ static bool gpuinfo_nvidia_get_device_handles(struct list_head *devices, unsigne
       gpu_infos[*count].base.vendor = &gpu_vendor_nvidia;
       nvmlPciInfo_t pciInfo;
       nvmlReturn_t pciInfoRet = nvmlDeviceGetPciInfo(gpu_infos[*count].gpuhandle, &pciInfo);
+#ifdef TEGRA_SUPPORT
+      // The GPU of nvgpu, which the Tegra backend reports
+      if (pciInfoRet == NVML_SUCCESS && nvgpu_bound && !gpuinfo_nvidia_is_pci_gpu(&pciInfo))
+        continue;
+#endif
       if (pciInfoRet == NVML_SUCCESS) {
         strncpy(gpu_infos[*count].base.pdev, pciInfo.busIdLegacy, PDEV_LEN);
         gpu_infos[*count].nvapihandle = gpuinfo_nvidia_nvapi_handle(pciInfo.bus);
@@ -1032,6 +1139,31 @@ static bool gpuinfo_nvidia_get_device_handles(struct list_head *devices, unsigne
     }
   }
 
+  return true;
+}
+
+// Reads the hotspot (hottest part of the die) temperature. Older drivers and GPUs without
+// the sensor do not report it.
+static bool nvidia_read_hotspot_temp(nvmlDevice_t device, unsigned int *hotspot_temp) {
+  if (!nvmlDeviceGetTemperatureV)
+    return false;
+  nvmlTemperature_v1_t temperature = {
+      .version = (unsigned int)(sizeof(temperature) | (1u << 24)),
+      .sensorType = NVML_TEMPERATURE_GPU_MAX,
+  };
+  if (nvmlDeviceGetTemperatureV(device, &temperature) != NVML_SUCCESS || temperature.temperature <= 0 ||
+      temperature.temperature >= 200)
+    return false;
+  *hotspot_temp = (unsigned int)temperature.temperature;
+  return true;
+}
+
+// Reads NVML_FI_DEV_MEMORY_TEMP. Consumer GPUs return NVML_ERROR_NOT_SUPPORTED for this field.
+static bool nvidia_read_mem_temp(nvmlDevice_t device, unsigned int *mem_temp) {
+  long long value;
+  if (!gpuinfo_nvidia_get_field_value_ll(device, NVML_FI_DEV_MEMORY_TEMP, 0, &value) || value <= 0 || value >= 200)
+    return false;
+  *mem_temp = (unsigned int)value;
   return true;
 }
 
@@ -1157,6 +1289,20 @@ static void gpuinfo_nvidia_populate_static_info(struct gpu_info *_gpu_info) {
                                                               &static_info->temperature_slowdown_threshold);
   if (last_nvml_return_status == NVML_SUCCESS)
     SET_VALID(gpuinfo_temperature_slowdown_threshold_valid, static_info->valid);
+
+  last_nvml_return_status = nvmlDeviceGetTemperatureThreshold(device, NVML_TEMPERATURE_THRESHOLD_MEM_MAX,
+                                                              &static_info->temperature_mem_max_threshold);
+  if (last_nvml_return_status == NVML_SUCCESS)
+    SET_VALID(gpuinfo_temperature_mem_max_threshold_valid, static_info->valid);
+
+  // Only datacenter GPUs report the memory temperature
+  unsigned int mem_temp;
+  static_info->mem_temp_sensor = nvidia_read_mem_temp(device, &mem_temp);
+
+  // NVML has no hotspot slowdown threshold: the interface colors the hotspot from the GPU
+  // temperature against its slowdown threshold instead
+  unsigned int hotspot_temp;
+  gpu_info->has_hotspot_temp = nvidia_read_hotspot_temp(device, &hotspot_temp);
 }
 
 static void gpuinfo_nvidia_refresh_dynamic_info(struct gpu_info *_gpu_info) {
@@ -1333,6 +1479,16 @@ static void gpuinfo_nvidia_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   last_nvml_return_status = nvmlDeviceGetTemperature(device, NVML_TEMPERATURE_GPU, &dynamic_info->gpu_temp);
   if (last_nvml_return_status == NVML_SUCCESS)
     SET_VALID(gpuinfo_gpu_temp_valid, dynamic_info->valid);
+
+  // Hotspot temperature
+  unsigned int hotspot_temp;
+  if (gpu_info->has_hotspot_temp && nvidia_read_hotspot_temp(device, &hotspot_temp))
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_hotspot_temp, hotspot_temp);
+
+  // Device memory temperature, only reported by datacenter GPUs
+  unsigned int mem_temp;
+  if (gpu_info->base.static_info.mem_temp_sensor && nvidia_read_mem_temp(device, &mem_temp))
+    SET_GPUINFO_DYNAMIC(dynamic_info, mem_temp, mem_temp);
 
   // Device power usage
   last_nvml_return_status = nvmlDeviceGetPowerUsage(device, &dynamic_info->power_draw);
