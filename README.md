@@ -749,7 +749,7 @@ off with `-D<OPTION>=OFF`. Then build:
 ```bash
 git clone https://github.com/Syllo/nvtop.git
 cd nvtop
-cmake -S . -B build -DNVIDIA_SUPPORT=ON -DAMDGPU_SUPPORT=ON -DINTEL_SUPPORT=ON
+cmake -S . -B build -DNVTOP_BUILD_AGGREGATOR=ON
 cmake --build build
 sudo cmake --install build
 ```

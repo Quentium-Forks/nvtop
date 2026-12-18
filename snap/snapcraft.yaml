@@ -126,9 +126,7 @@ parts:
     cmake-parameters:
       - -DCMAKE_BUILD_TYPE=Release
       - -DCMAKE_INSTALL_PREFIX=/usr
-      - -DNVIDIA_SUPPORT=ON
-      - -DAMDGPU_SUPPORT=ON
-      - -DINTEL_SUPPORT=ON
+      - -DNVTOP_BUILD_AGGREGATOR=ON
     override-pull: |
       craftctl default
       VERSION="$(git describe --tags --abbrev=0)"

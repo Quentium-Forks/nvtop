@@ -20,9 +20,7 @@ NVTOP stands for Neat Videocard TOP, a (h)top like task monitor for GPUs and acc
 cmake -S . -B build \
     -DCMAKE_INSTALL_PREFIX=%{_prefix} \
     -DCMAKE_BUILD_TYPE=Release \
-    -DNVIDIA_SUPPORT=ON \
-    -DAMDGPU_SUPPORT=ON \
-    -DINTEL_SUPPORT=ON
+    -DNVTOP_BUILD_AGGREGATOR=ON
 
 cmake --build build -j $(nproc)
 
@@ -35,9 +33,11 @@ DESTDIR=%{buildroot} cmake --install build
 %license LICENSE
 %doc README.md
 %{_bindir}/%{name}
+%{_bindir}/%{name}-aggregate
 %{_datadir}/applications/%{name}.desktop
 %{_datadir}/metainfo/io.github.syllo.%{name}.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 %{_mandir}/man1/%{name}.1.*
+%{_mandir}/man1/%{name}-aggregate.1.*
 
 %changelog
