@@ -1,3 +1,62 @@
+nvtop (4.0.0-1) stable; urgency=medium
+
+  * NVIDIA Tegra (Jetson) GPUs through the nvgpu driver, no library needed - @peters
+  * Intel Gaudi HPUs through libhlml - @dot1x
+  * Intel NPUs (intel_vpu driver: Meteor Lake to Panther Lake) - @s3644
+  * Processes and per-process memory - @Syllo
+  * AMD Ryzen AI NPUs (amdxdna driver) - @SDNick484
+  * T-Head PPUs through HGML - @playnee
+  * Qualcomm Cloud AI 80, Cloud AI 100 and AI200 accelerators (qaic driver) - @Syllo
+  * Optional HVX/HMX utilization through QMonitor from the Cloud AI SDK
+  * Per-process GPU utilization, power, clocks, temperature and fan for Apple GPUs - @spofdamon
+  * AMD Radeon GPUs in Macs (temperature, power, clocks, fan, used VRAM) - @NicolBol
+  
+  * nvtop -R/--replay shows the snapshots of nvtop -l in the interface, live or from a recording - @Syllo
+  * New nvtop-aggregate program to watch the GPUs of several machines in one nvtop, e.g. nvtop-aggregate 'ssh -n host-a nvtop -l' 'ssh -n host-b nvtop -l' | nvtop -R - -   * @Syllo
+  * Hostname in the shortcut bar (NVTOP_HOSTNAME) - @fedemengo
+  
+  * Smooth graphs drawn with braille dots, and graphical utilization bars - @Syllo
+  * Each device header now sits above its own chart - @Syllo, @stolk
+  * Hide the device headers (--no-headers) or the plots, and show the latest values in the chart legends (GPU0 45%) - @fedemengo, @Syllo
+  * Process tree layout: each device gets a row with the values of its header, with its processes below it. Shown automatically when a GPU has SR-IOV virtual functions,   or * always with Process tree in F2 → Processes - @Syllo
+  * The TYPE column shows what each process does like permissions: G graphics, C compute, V video (e.g. G·V), ··· when idle, and N/A when the driver can't tell - @stolk,   * @Syllo
+  * Process filters by type (-t graphics,compute,video,idle,unknown, or one toggle per type in F2), by user (--user, -U), and a live / filter as in htop - @fedemengo,   @Syllo
+  * Sort the processes by several columns - @Syllo
+  * Mouse support: click shortcuts, processes, column headers and setup entries, and scroll with the wheel - @Syllo
+  * Interactive help with F1 or ? - @Syllo
+  * Preferences are saved automatically on exit, so F12 is no longer needed - @Syllo
+  
+  * The JSON output now has every field nvtop collects, documented in docs/snapshot-format.md - @Syllo
+  
+  * HBM memory temperature on datacenter GPUs - @zendoz
+  * Report the fastest fan when a GPU has several - @cr4zyc4t
+  
+  * More information from the driver's gpu_metrics: whole-GPU encode/decode usage, SoC/fabric/video clocks, MI300 PCIe throughput, graphics-only power and memory traffic   on * APUs, fan speed from RPM - @Syllo
+  * NPU utilization, power and clock on Strix APUs - @Syllo
+  * Count ROCm/HIP (KFD) compute work in per-process usage - @Syllo
+  * Use the PCIe link reported by the GPU firmware (correct link in virtual machines) - @Syllo
+  
+  * SR-IOV: utilization of the virtual functions - @visbits
+  * SR-IOV: virtual functions are shown under their physical function, in the device header and the process tree - @Syllo
+  * Sleeping GPUs are no longer woken up (idle power from 43 W down to 11 W in one report) - @stolk
+  
+  * Correct memory, C2C link and fan reporting on unified-memory SoCs (GB10/DGX Spark) - @Archmonger
+  * Temperature thresholds were in millidegrees, so overheat colors never showed (MetaX fixed too) - @Syllo
+  * Find the slowest PCIe link on the path, and don't show a garbage link when none is found - @Syllo
+  * Don't skip GPUs whose PCI enable count is above 1 - @Syllo
+  * Fix Panfrost profiling setup and device list corruption - @Syllo
+  * Correct the Adreno X2-90 name and add X2-85 variants - @romanstingler
+  * Fix a 32-bit overflow in memory reporting on Qualcomm and Rockchip NPUs - @Syllo
+  * Fix a crash in the Chart setup window when GPUs plot different metrics - @Syllo
+  * Show control characters in command lines as spaces, so they no longer garble the screen - @aozmekik
+  * Emit valid JSON for any command line or device name - @Syllo
+  * Fix sorting by the TYPE column - @fedemengo
+  * Clear leftover headers when a device is unmonitored - @Syllo
+  * Read CPU and memory usage for process names containing ) - @Chorispora
+  * Reject malformed --encode-hide durations - @Chorispora
+
+ -- Quentin Lienhardt <pro@quentium.fr>  Fri, 18 Dec 2026 16:00:00 +0100
+ 
 nvtop (3.4.0-1) stable; urgency=medium
 
   * Radeon GPUs - @gusteivos

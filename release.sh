@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION=3.4.0
+VERSION=4.0.0
 DIR=nvtop-$VERSION
 ARCH=$(uname -m)
 ARCH_DPKG=$(dpkg --print-architecture)
